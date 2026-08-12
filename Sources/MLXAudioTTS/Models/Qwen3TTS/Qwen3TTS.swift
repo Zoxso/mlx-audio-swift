@@ -409,9 +409,21 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
         }
 
+        // Per-phase decode-loop profiling. MLX arrays are lazy: the talker and
+        // code-predictor brackets below measure graph-construction (CPU-side
+        // build + any internal syncs) time, not necessarily device wall time —
+        // that's expected. The sync bracket around eval()+.item() is where the
+        // graph actually gets materialized and is the true blocking wait. Do
+        // not add extra eval() calls in the talker/codePred brackets to force
+        // an earlier sync — that changes the pipeline being measured.
+        let decodeProfile = ProcessInfo.processInfo.environment["MLXAUDIO_DECODE_PROFILE"] == "1"
+        var talkerTime = 0.0, codePredTime = 0.0, syncTime = 0.0, audioChunkTime = 0.0
+
         for step in 0 ..< effectiveMaxTokens {
             try Task.checkCancellation()
             // Forward pass through talker
+            let talkerStart = decodeProfile ? CFAbsoluteTimeGetCurrent() : 0
+
             let (logits, hidden) = talker(inputEmbeds, cache: cache)
 
             // Sample first codebook token
@@ -427,6 +439,8 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
                 minP: minP
             )
 
+            if decodeProfile { talkerTime += CFAbsoluteTimeGetCurrent() - talkerStart }
+
             // Defer sync to the eval boundary with inputEmbeds.
             let isEOS = nextToken .== eosTokenArray
 
@@ -436,6 +450,8 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             for layerCache in codeCache {
                 _ = layerCache.trim(layerCache.offset)
             }
+
+            let codePredStart = decodeProfile ? CFAbsoluteTimeGetCurrent() : 0
 
             for codeIdx in 0 ..< talkerConfig.numCodeGroups - 1 {
                 let codeInput: MLXArray
@@ -460,6 +476,8 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
                 codeTokens.append(nextCode)
             }
 
+            if decodeProfile { codePredTime += CFAbsoluteTimeGetCurrent() - codePredStart }
+
             let allCodes = concatenated(codeTokens, axis: 1) // [1, num_code_groups]
 
             // Prepare next input
@@ -478,11 +496,18 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             }
 
             inputEmbeds = textEmbed + codecEmbed
+
+            let syncStart = decodeProfile ? CFAbsoluteTimeGetCurrent() : 0
+
             eval(inputEmbeds, isEOS)
 
             let tokenId = Int(nextToken[0, 0].item(Int32.self))
+            let isEOSValue = isEOS.item(Bool.self)
+
+            if decodeProfile { syncTime += CFAbsoluteTimeGetCurrent() - syncStart }
+
             onToken?(tokenId)
-            if isEOS.item(Bool.self) {
+            if isEOSValue {
                 break
             }
             generatedCodebookTokens.append(tokenId)
@@ -492,6 +517,8 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             if let onAudioChunk {
                 let newTokens = generatedCodes.count - decodedTokens
                 if newTokens >= streamingChunkSize {
+                    let audioChunkStart = decodeProfile ? CFAbsoluteTimeGetCurrent() : 0
+
                     let codesChunk = stacked(Array(generatedCodes[decodedTokens...]), axis: 1)
                     let codesForDecoder = codesChunk.transposed(0, 2, 1)
                     eval(codesForDecoder)
@@ -500,6 +527,9 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
                     eval(audioChunk)
 
                     decodedTokens = generatedCodes.count
+
+                    if decodeProfile { audioChunkTime += CFAbsoluteTimeGetCurrent() - audioChunkStart }
+
                     onAudioChunk(audioChunk)
                 }
             }
@@ -507,6 +537,10 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
             if step > 0, step % 50 == 0 {
                 Memory.clearCache()
             }
+        }
+
+        if decodeProfile {
+            print("[decode-profile] steps=\(generatedCodes.count) talker=\(Int(talkerTime * 1000))ms codePred=\(Int(codePredTime * 1000))ms sync=\(Int(syncTime * 1000))ms audioChunk=\(Int(audioChunkTime * 1000))ms")
         }
 
         try Task.checkCancellation()
