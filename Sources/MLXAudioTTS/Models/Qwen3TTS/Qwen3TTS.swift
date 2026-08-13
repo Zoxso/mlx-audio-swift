@@ -386,6 +386,19 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         var generatedCodebookTokens = [Int]()
         let eosTokenId = talkerConfig.codecEosTokenId
 
+        // Deferred-sync pipeline state: the most recently generated step's
+        // sampled token / EOS flag / codebook stack, kicked onto the GPU via
+        // asyncEval but not yet materialized. Materializing (and appending to
+        // generatedCodes/generatedCodebookTokens) happens one loop iteration
+        // later, once the GPU has had a chance to make progress on the next
+        // step's graph. This means generatedCodes/generatedCodebookTokens
+        // only ever hold *confirmed* (non-EOS) steps - the still-pending step
+        // is never appended until we know it isn't EOS, so there's nothing to
+        // roll back and streaming can never observe an unconfirmed step.
+        var pendingToken: MLXArray? = nil
+        var pendingIsEOS: MLXArray? = nil
+        var pendingCodes: MLXArray? = nil
+
         // Suppress special tokens
         let suppressTokens = (talkerConfig.vocabSize - 1024 ..< talkerConfig.vocabSize)
             .filter { $0 != eosTokenId }
@@ -412,8 +425,12 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         // Per-phase decode-loop profiling. MLX arrays are lazy: the talker and
         // code-predictor brackets below measure graph-construction (CPU-side
         // build + any internal syncs) time, not necessarily device wall time —
-        // that's expected. The sync bracket around eval()+.item() is where the
-        // graph actually gets materialized and is the true blocking wait. Do
+        // that's expected. The sync bracket now wraps asyncEval() (kicking
+        // this step's graph, non-blocking) plus the .item() calls that
+        // materialize the *previous* step's pending token/EOS flag — that
+        // pending wait is where the pipeline overlaps GPU work for the
+        // current step with CPU-blocking sync for the previous one, and is
+        // the metric to compare against the pre-pipeline "sync" number. Do
         // not add extra eval() calls in the talker/codePred brackets to force
         // an earlier sync — that changes the pipeline being measured.
         let decodeProfile = ProcessInfo.processInfo.environment["MLXAUDIO_DECODE_PROFILE"] == "1"
@@ -499,21 +516,54 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
             let syncStart = decodeProfile ? CFAbsoluteTimeGetCurrent() : 0
 
-            eval(inputEmbeds, isEOS)
+            // Kick this step's graph onto the GPU without blocking. We don't
+            // yet know whether `nextToken` is EOS - that's only discovered
+            // one iteration from now, once the GPU has had a chance to make
+            // progress on it concurrently with this step's own graph
+            // construction (see the pending block below).
+            asyncEval(inputEmbeds, isEOS, nextToken)
 
-            let tokenId = Int(nextToken[0, 0].item(Int32.self))
-            let isEOSValue = isEOS.item(Bool.self)
+            if let prevToken = pendingToken, let prevEOS = pendingIsEOS, let prevCodes = pendingCodes {
+                // Materialize the PREVIOUS step's results. The GPU has been
+                // working on that step's graph (and now this step's too)
+                // since it was kicked last iteration, so this wait is
+                // shorter than a synchronous eval() would have been.
+                let prevTokenId = Int(prevToken[0, 0].item(Int32.self))
+                let prevWasEOS = prevEOS.item(Bool.self)
+
+                onToken?(prevTokenId)
+
+                if prevWasEOS {
+                    // The previous step was actually EOS. This step's
+                    // just-kicked graph was built from a post-EOS embedding -
+                    // it's an overshoot, computed speculatively before we
+                    // could know better. Drop it (never materialize or
+                    // append it) and stop. The talker/code-predictor caches
+                    // have advanced one extra step past EOS as a result of
+                    // that overshoot forward pass, but generation ends here,
+                    // so nothing downstream reads those offsets and no
+                    // correction is needed.
+                    pendingToken = nil
+                    pendingIsEOS = nil
+                    pendingCodes = nil
+                    if decodeProfile { syncTime += CFAbsoluteTimeGetCurrent() - syncStart }
+                    break
+                }
+
+                generatedCodebookTokens.append(prevTokenId)
+                generatedCodes.append(prevCodes)
+            }
+
+            pendingToken = nextToken
+            pendingIsEOS = isEOS
+            pendingCodes = allCodes
 
             if decodeProfile { syncTime += CFAbsoluteTimeGetCurrent() - syncStart }
 
-            onToken?(tokenId)
-            if isEOSValue {
-                break
-            }
-            generatedCodebookTokens.append(tokenId)
-            generatedCodes.append(allCodes)
-
-            // Streaming: decode and yield audio chunks during generation
+            // Streaming: decode and yield audio chunks during generation.
+            // generatedCodes only ever contains confirmed (non-EOS) steps -
+            // the pending/unconfirmed step above is appended only once we
+            // know it isn't EOS, so this can never consume the overshoot.
             if let onAudioChunk {
                 let newTokens = generatedCodes.count - decodedTokens
                 if newTokens >= streamingChunkSize {
@@ -536,6 +586,24 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
             if step > 0, step % 50 == 0 {
                 Memory.clearCache()
+            }
+        }
+
+        // Flush the final pending step. If the loop exited via the EOS break
+        // above, pendingToken/pendingIsEOS/pendingCodes were already cleared
+        // and there's nothing left to flush. If the loop exited by
+        // exhausting effectiveMaxTokens, the last step's data was kicked via
+        // asyncEval but never got a following iteration to materialize it -
+        // do that now, one final time.
+        if let prevToken = pendingToken, let prevEOS = pendingIsEOS, let prevCodes = pendingCodes {
+            let prevTokenId = Int(prevToken[0, 0].item(Int32.self))
+            let prevWasEOS = prevEOS.item(Bool.self)
+
+            onToken?(prevTokenId)
+
+            if !prevWasEOS {
+                generatedCodebookTokens.append(prevTokenId)
+                generatedCodes.append(prevCodes)
             }
         }
 
